@@ -26,7 +26,7 @@ export const governanceApi = {
         activeLocation,
         activeState,
         history: history.map(h => ({ sender: h.sender, text: h.text }))
-      });
+      }, { timeout: 60000 });
 
       if (response.data && response.data.data) {
         return response.data.data;

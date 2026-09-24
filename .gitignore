@@ -23,6 +23,8 @@ bin/
 logs/
 uploads/
 scratch/
+.env
+.env.local
 
 # OS & MS Office temporary files
 .DS_Store

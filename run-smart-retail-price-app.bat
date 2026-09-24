@@ -10,20 +10,35 @@ echo.
 echo Initializing environment variables...
 echo.
 
+:: Load environment variables from .env if present
+if exist "%~dp0.env" (
+    for /f "usebackq tokens=1* delims==" %%a in ("%~dp0.env") do (
+        set "line=%%a"
+        if not "!line:~0,1!"=="#" (
+            if not "%%a"=="" set "%%a=%%b"
+        )
+    )
+)
+
 :: 1. Set JDK 17 Path
-if exist "C:\Program Files\Microsoft\jdk-17.0.17.10-hotspot" (
+if exist "C:\Program Files\Java\jdk-17" (
+    set "JAVA_HOME=C:\Program Files\Java\jdk-17"
+    set "PATH=C:\Program Files\Java\jdk-17\bin;%PATH%"
+) else if exist "C:\Program Files\Microsoft\jdk-17.0.17.10-hotspot" (
     set "JAVA_HOME=C:\Program Files\Microsoft\jdk-17.0.17.10-hotspot"
     set "PATH=C:\Program Files\Microsoft\jdk-17.0.17.10-hotspot\bin;%PATH%"
 )
 
 :: 2. Determine Maven executable path
 set "MVN_CMD=mvn"
-if exist "%~dp0maven\apache-maven-3.9.9\bin\mvn.cmd" (
+if exist "%LOCALAPPDATA%\Maven\apache-maven-3.9.9\bin\mvn.cmd" (
+    set "MVN_CMD=%LOCALAPPDATA%\Maven\apache-maven-3.9.9\bin\mvn.cmd"
+) else if exist "%~dp0maven\apache-maven-3.9.9\bin\mvn.cmd" (
     set "MVN_CMD=%~dp0maven\apache-maven-3.9.9\bin\mvn.cmd"
 )
 
 echo [1/2] Launching Spring Boot Backend Microservice on Port 8090...
-start "Smart Retail Backend (Port 8090)" cmd /k "cd /d "%~dp0" && set "JAVA_HOME=C:\Program Files\Microsoft\jdk-17.0.17.10-hotspot" && set "PATH=C:\Program Files\Microsoft\jdk-17.0.17.10-hotspot\bin;%%PATH%%" && "%MVN_CMD%" spring-boot:run"
+start "Smart Retail Backend (Port 8090)" cmd /k "cd /d "%~dp0" && set "JAVA_HOME=%JAVA_HOME%" && set "PATH=%JAVA_HOME%\bin;%%PATH%%" && "%MVN_CMD%" spring-boot:run"
 
 echo [2/2] Launching React Desktop UI Application on Port 3000...
 start "Smart Retail React UI (Port 3000)" cmd /k "cd /d "%~dp0frontend" && npm run dev -- --port 3000 --host"
@@ -42,5 +57,4 @@ echo   - Backend Service: http://localhost:8090
 echo   - React Desktop UI: http://localhost:3000
 echo   Keep the command windows open while using the app.
 echo =========================================================================
-echo.
-pause
+timeout /t 5 >nul
