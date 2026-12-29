@@ -93,7 +93,11 @@ public class FairnessEngineServiceImpl implements FairnessEngineService {
             percentDiff = priceDiff.divide(baselineMarketPrice, 4, RoundingMode.HALF_UP).doubleValue() * 100.0;
         }
 
-        // ─── 4. Compute Fairness Score & Status ──────────────────────────────────
+        // ─── 4. Compute Fairness Score & Status (Category-aware retail tolerance) ──
+        double fairUpperBound = resolveCategoryFairUpperBound(commodity);
+        double slightlyHighUpper = fairUpperBound + 10.0;
+        double highUpper = fairUpperBound + 25.0;
+
         FairnessStatus status;
         int fairnessScore;
         String recommendation;
@@ -104,27 +108,30 @@ public class FairnessEngineServiceImpl implements FairnessEngineService {
             recommendation = String.format(
                 "Great deal! Your price (₹%.2f) is %.1f%% below the %s regional baseline (₹%.2f). [%s]",
                 purchasePrice, Math.abs(percentDiff), market.getCity(), baselineMarketPrice, baselineSource);
-        } else if (percentDiff <= 5.0) {
+        } else if (percentDiff <= fairUpperBound) {
             status = FairnessStatus.FAIR;
-            fairnessScore = Math.max(90, (int) Math.round(100 - (percentDiff * 0.8)));
+            fairnessScore = Math.max(88, (int) Math.round(100 - Math.max(0.0, percentDiff) * 0.9));
             recommendation = String.format(
-                "Fair Price! Your price (₹%.2f) is within acceptable market range for %s (Regional Baseline: ₹%.2f).",
-                purchasePrice, market.getCity(), baselineMarketPrice);
-        } else if (percentDiff <= 15.0) {
+                "Fair Price! Your price (₹%.2f) is within acceptable retail range (<= +%.0f%%) for %s (Regional Baseline: ₹%.2f).",
+                purchasePrice, fairUpperBound, market.getCity(), baselineMarketPrice);
+        } else if (percentDiff <= slightlyHighUpper) {
             status = FairnessStatus.SLIGHTLY_HIGH;
-            fairnessScore = Math.max(70, (int) Math.round(90 - (percentDiff * 1.5)));
+            double excess = percentDiff - fairUpperBound;
+            fairnessScore = Math.max(68, (int) Math.round(88 - excess * 2.0));
             recommendation = String.format(
-                "Slightly High. You paid %.1f%% above regional average rate of ₹%.2f in %s. [%s]",
+                "Slightly High. You paid %.1f%% above regional baseline rate of ₹%.2f in %s. [%s]",
                 percentDiff, baselineMarketPrice, market.getCity(), baselineSource);
-        } else if (percentDiff <= 30.0) {
+        } else if (percentDiff <= highUpper) {
             status = FairnessStatus.HIGH;
-            fairnessScore = Math.max(40, (int) Math.round(75 - (percentDiff * 1.5)));
+            double excess = percentDiff - slightlyHighUpper;
+            fairnessScore = Math.max(38, (int) Math.round(68 - excess * 2.0));
             recommendation = String.format(
                 "High Price Warning! Overcharged by %.1f%% compared to regional market rate (₹%.2f). [%s]",
                 percentDiff, baselineMarketPrice, baselineSource);
         } else {
             status = FairnessStatus.VERY_HIGH;
-            fairnessScore = Math.max(0, (int) Math.round(40 - (percentDiff * 0.5)));
+            double excess = percentDiff - highUpper;
+            fairnessScore = Math.max(0, (int) Math.round(38 - excess * 0.6));
             recommendation = String.format(
                 "Potential Price Gouging Warning! You paid %.1f%% above regional baseline price (₹%.2f). Consider filing a complaint. [%s]",
                 percentDiff, baselineMarketPrice, baselineSource);
@@ -179,14 +186,17 @@ public class FairnessEngineServiceImpl implements FairnessEngineService {
      * Production-grade spatial interpolation using Haversine Geolocation Distance-Decay (IDW).
      */
     private SpatialBaselineResult resolveProductionBaseline(Commodity commodity, Market targetMarket) {
-        // Tier 0: Primary MongoDB High-Volume Market Observation Store
+        // Tier 0: Primary MongoDB High-Volume Market Observation Store (wholesale mandi -> retail-adjusted +15%)
         try {
             if (observationRepository != null) {
                 Optional<MarketPriceObservation> mongoObs = observationRepository.findTopByCommodityIdAndMarketIdOrderByObservedAtDesc(commodity.getId(), targetMarket.getId());
                 if (mongoObs.isPresent() && mongoObs.get().getModalPrice() != null) {
                     MarketPriceObservation obs = mongoObs.get();
+                    BigDecimal retailAdjusted = obs.getModalPrice()
+                            .multiply(BigDecimal.valueOf(1.15))
+                            .setScale(2, RoundingMode.HALF_UP);
                     SpatialBaselineResult res = new SpatialBaselineResult(
-                            obs.getModalPrice(), 0.98, false, "MongoDB Live Agmarknet Observation (" + obs.getMarketName() + ")"
+                            retailAdjusted, 0.98, false, "MongoDB Live Agmarknet Observation (Retail-adjusted +15%: " + obs.getMarketName() + ")"
                     );
                     res.referenceSource = obs.getSource() != null ? obs.getSource() : "AGMARKNET";
                     res.referenceObservedAt = obs.getObservedAt() != null ? obs.getObservedAt() : Instant.now();
@@ -220,11 +230,32 @@ public class FairnessEngineServiceImpl implements FairnessEngineService {
             return new SpatialBaselineResult(cityAvg.get(), 0.82, false, targetMarket.getCity() + " District Verified Average");
         }
 
-        // Tier 4: Inverse-Distance Weighted (IDW) Spatial Proximity Engine (Nearby Markets within 300 km)
-        double targetLat = targetMarket.getLatitude() != null ? targetMarket.getLatitude() : 11.0168; // Default Coimbatore lat
-        double targetLon = targetMarket.getLongitude() != null ? targetMarket.getLongitude() : 76.9558; // Default Coimbatore lon
+        // Tier 4: Inverse-Distance Weighted (IDW) Spatial Proximity Engine (only when target coordinates exist)
+        if (targetMarket.getLatitude() != null && targetMarket.getLongitude() != null) {
+            List<Market> allMarkets = marketRepository.findAll();
+            SpatialBaselineResult primaryIdw = computeIdwBaseline(commodity, targetMarket, allMarkets, 150.0);
+            if (primaryIdw != null) {
+                return primaryIdw;
+            }
+            SpatialBaselineResult regionalIdw = computeIdwBaseline(commodity, targetMarket, allMarkets, 250.0);
+            if (regionalIdw != null) {
+                return regionalIdw;
+            }
+        }
 
-        List<Market> allMarkets = marketRepository.findAll();
+        // Tier 5: Category-aware Cold Start (No data anywhere in regional vicinity)
+        BigDecimal basePrice = resolveColdStartFallbackPrice(commodity);
+        return new SpatialBaselineResult(
+            basePrice,
+            0.35,
+            true, // Explicit Cold Start Flag
+            "Category Benchmark (Cold Start - No regional data)"
+        );
+    }
+
+    private SpatialBaselineResult computeIdwBaseline(Commodity commodity, Market targetMarket, List<Market> allMarkets, double radiusKm) {
+        double targetLat = targetMarket.getLatitude();
+        double targetLon = targetMarket.getLongitude();
         double totalWeightedPriceSum = 0.0;
         double totalWeightSum = 0.0;
         double closestDistanceKm = Double.MAX_VALUE;
@@ -245,13 +276,10 @@ public class FairnessEngineServiceImpl implements FairnessEngineService {
             if (otherMarketPriceOpt.isPresent()) {
                 double price = otherMarketPriceOpt.get().doubleValue();
                 double distKm = calculateHaversineDistanceKm(targetLat, targetLon, otherMarket.getLatitude(), otherMarket.getLongitude());
-
-                if (distKm < closestDistanceKm) {
-                    closestDistanceKm = distKm;
-                }
-
-                // Consider only nearby markets within 350 km radius (Regional Buffer)
-                if (distKm <= 350.0) {
+                if (distKm <= radiusKm) {
+                    if (distKm < closestDistanceKm) {
+                        closestDistanceKm = distKm;
+                    }
                     double weight = 1.0 / Math.pow(distKm + 10.0, 2);
                     totalWeightedPriceSum += price * weight;
                     totalWeightSum += weight;
@@ -263,18 +291,39 @@ public class FairnessEngineServiceImpl implements FairnessEngineService {
         if (totalWeightSum > 0.0 && nearbyMarketsCount > 0) {
             BigDecimal idwPrice = BigDecimal.valueOf(totalWeightedPriceSum / totalWeightSum).setScale(2, RoundingMode.HALF_UP);
             double confidence = closestDistanceKm < 50.0 ? 0.78 : (closestDistanceKm < 150.0 ? 0.70 : 0.60);
-            String desc = String.format("Spatial IDW Interpolation (%d nearby markets, closest %.0f km)", nearbyMarketsCount, closestDistanceKm);
+            String desc = String.format("Spatial IDW Interpolation (%.0f km radius, %d nearby markets, closest %.0f km)", radiusKm, nearbyMarketsCount, closestDistanceKm);
             return new SpatialBaselineResult(idwPrice, confidence, false, desc);
         }
+        return null;
+    }
 
-        // Tier 5: Absolute Cold Start (No data anywhere in regional vicinity)
-        BigDecimal basePrice = commodity.getBaseBenchmarkPrice() != null ? commodity.getBaseBenchmarkPrice() : BigDecimal.valueOf(35.00);
-        return new SpatialBaselineResult(
-            basePrice,
-            0.35,
-            true, // Explicit Cold Start Flag
-            "Government Mandi Benchmark (Cold Start - No regional data)"
-        );
+    private double resolveCategoryFairUpperBound(Commodity commodity) {
+        String categoryName = commodity.getCategory() != null && commodity.getCategory().getName() != null
+                ? commodity.getCategory().getName().toLowerCase()
+                : "";
+        if (categoryName.contains("vegetable") || categoryName.contains("fruit")) {
+            return 10.0;
+        }
+        return 7.0;
+    }
+
+    private BigDecimal resolveColdStartFallbackPrice(Commodity commodity) {
+        if (commodity.getBaseBenchmarkPrice() != null) {
+            return commodity.getBaseBenchmarkPrice();
+        }
+        String categoryName = commodity.getCategory() != null && commodity.getCategory().getName() != null
+                ? commodity.getCategory().getName().toLowerCase()
+                : "";
+        if (categoryName.contains("grain") || categoryName.contains("pulse")) {
+            return BigDecimal.valueOf(60.00);
+        }
+        if (categoryName.contains("fruit")) {
+            return BigDecimal.valueOf(80.00);
+        }
+        if (categoryName.contains("vegetable")) {
+            return BigDecimal.valueOf(40.00);
+        }
+        return BigDecimal.valueOf(45.00);
     }
 
     private double calculateHaversineDistanceKm(double lat1, double lon1, double lat2, double lon2) {
